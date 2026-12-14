@@ -30,7 +30,9 @@ These are third-party services; check each provider's terms before using this be
 
 ## `index.html` — ZIP code demographic map
 
-Enter a ZIP code to see census tracts shaded by median household income, share of people of color, or share speaking a non-English language at home (slider switches layers). It runs entirely in the browser; open the file directly or use the GitHub Pages site. No API key needed.
+Enter a ZIP code to see census tracts shaded by median household income, share of people of color, or share speaking a non-English language at home, plus the Trust for Public Land's urban heat severity layer. A continuous slider fades between the four layers so you can view two at once; hover a tract for its numbers. It runs entirely in the browser; open the file directly or use the GitHub Pages site. No API key needed.
+
+Heat severity (rated 1–5 relative to each city, only available inside cities) comes from the same TPL image service as `medford.html`. If your browser blocks that host, run `python3 server.py` and open `http://127.0.0.1:8766/index.html`; the page falls back to the local proxy automatically.
 
 Data: American Community Survey 5-year estimates by census tract, served by Esri's public Living Atlas ACS layers (U.S. Census Bureau data); tract boundaries from TIGERweb; ZIP lookup from Zippopotam.us; basemap from Esri. Median income is top-coded at $250,001 by the Census Bureau. (The Census Bureau's own data API now requires a key, so it isn't used.)
 

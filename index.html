@@ -23,8 +23,9 @@
   aside h2 { font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:18px 0 8px; }
   aside h2:first-child { margin-top:0; }
   .ticks { display:flex; justify-content:space-between; font-size:13px; color:var(--muted); margin-top:2px; }
-  .ticks span { cursor:pointer; flex:1; text-align:center; }
+  .ticks span { cursor:pointer; flex:1; text-align:center; transition:opacity .1s; }
   .ticks span:first-child { text-align:left; } .ticks span:last-child { text-align:right; }
+  .lg { margin-bottom:10px; } .lg b { font-size:13px; }
   .ticks span.on { color:var(--ink); font-weight:600; }
   input[type=range] { width:100%; accent-color:var(--accent); }
   #legend .bar { height:12px; border-radius:6px; }
@@ -49,16 +50,19 @@
 <main>
   <div id="map"></div>
   <aside>
-    <h2>Slide to change layer</h2>
-    <input id="slider" type="range" min="0" max="2" step="1" value="0" disabled>
-    <div class="ticks" id="ticks"><span data-i="0" class="on">Wealth</span><span data-i="1">Race</span><span data-i="2">Language</span></div>
+    <h2>Slide to blend layers</h2>
+    <input id="slider" type="range" min="0" max="300" step="1" value="0" disabled aria-label="Blend between wealth, race, language and heat">
+    <div class="ticks" id="ticks"><span data-i="0" class="on">Wealth</span><span data-i="1">Race</span><span data-i="2">Language</span><span data-i="3">Heat</span></div>
     <p id="desc"></p>
     <h2>Legend</h2>
     <div id="legend"></div>
-    <h2>Spread across this area</h2>
-    <canvas id="hist" width="600" height="180"></canvas>
-    <div id="stats"></div>
-    <p style="font-size:12px;color:var(--muted);margin-top:16px">Data: American Community Survey 5-year estimates by census tract, via Esri Living Atlas (U.S. Census Bureau). Tract boundaries: TIGERweb. ZIP lookup: Zippopotam.us. Basemap: Esri.</p>
+    <div id="spread">
+      <h2>Spread across this area</h2>
+      <canvas id="hist" width="600" height="180"></canvas>
+      <div id="stats"></div>
+    </div>
+    <p id="heatNote" style="font-size:13px;color:var(--muted)"></p>
+    <p style="font-size:12px;color:var(--muted);margin-top:16px">Data: American Community Survey 5-year estimates by census tract, via Esri Living Atlas (U.S. Census Bureau). Tract boundaries: TIGERweb. ZIP lookup: Zippopotam.us. Heat severity: Trust for Public Land (2022), shown only inside cities. Basemap: Esri.</p>
   </aside>
 </main>
 
@@ -77,14 +81,23 @@ const METRICS = [
     desc:'Share of residents 5+ who speak a language other than English at home. Darker orange = a larger share.',
     colors:['#ffffd4','#fed98e','#fe9929','#993404'],
     fmt:v=>v.toFixed(0)+'%', lo:'Smaller share', hi:'Larger share' },
+  { name:'Heat', raster:true, title:'Heat severity',
+    desc:'Urban heat severity from satellite surface temperatures, rated 1 (mild) to 5 (severe) relative to the rest of the city. Only available inside cities.',
+    colors:['#fcded0','#f6b9a0','#eb7352','#be2823','#821414'], lo:'1 Mild', hi:'5 Severe' },
 ];
+const HEAT_URL = 'https://server4.tplgis.org/arcgis4/rest/services/NATIONAL/uhi_city_severity_2022/ImageServer/exportImage';
+const HEAT_RULE = JSON.stringify({rasterFunction:'Colormap', rasterFunctionArguments:{Colormap:
+  METRICS[3].colors.map((c,i)=>[i+1,...hex(c)])}});
 
 const map = L.map('map').setView([39.5,-98.35],4);
 const ESRI = 'https://server.arcgisonline.com/ArcGIS/rest/services/';
 L.tileLayer(ESRI+'Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}', {attribution:'Basemap &copy; Esri', maxZoom:16}).addTo(map);
 map.createPane('labels').style.zIndex = 450; map.getPane('labels').style.pointerEvents = 'none';
 L.tileLayer(ESRI+'Canvas/World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}', {pane:'labels', maxZoom:16}).addTo(map);
-let layer = null, features = [], idx = 0, scale = null;
+map.createPane('tracts').style.zIndex = 405;
+map.createPane('heat').style.zIndex = 410;
+map.createPane('hit').style.zIndex = 430;
+let tractLayers = [], hitLayer = null, features = [], weights = [1,0,0,0], heatOverlay = null, heatSeq = 0, heatBase = HEAT_URL;
 
 const $ = id => document.getElementById(id);
 const status = (t, err) => { $('status').textContent = t; $('status').className = err ? 'err' : ''; };
@@ -153,68 +166,110 @@ async function load(zip){
     });
     if (!features.length) throw new Error('No data available for tracts in this area.');
 
-    computeScale();   // styleFor() needs the scale as soon as the layer is created
-    if (layer) layer.remove();
-    layer = L.geoJSON({type:'FeatureCollection', features}, {
-      style: styleFor,
-      onEachFeature: (f,l)=>{
-        const p = f.properties;
-        l.bindTooltip('<b>Tract '+p.TRACT.replace(/(\d\d)$/,'.$1')+'</b><br>Population: '+Math.round(p.pop).toLocaleString()
-          +'<br>Median income: '+(isNaN(p.income)?'n/a':METRICS[0].fmt(p.income))
-          +'<br>People of color: '+p.poc.toFixed(0)+'%'
-          +'<br>Non-English at home: '+(isNaN(p.nonEng)?'n/a':p.nonEng.toFixed(0)+'%'), {sticky:true});
-      }
-    }).addTo(map);
-    map.fitBounds(layer.getBounds());
+    computeScales();
+    buildLayers();
+    map.fitBounds(hitLayer.getBounds());
     $('slider').disabled = false;
-    update();
+    setPos(+$('slider').value / 100);
+    refreshHeat();
     status(z.places[0]['place name']+', '+z.places[0]['state abbreviation']+' · '+features.length+' census tracts');
   } catch(e) {
     status(e.message, true);
   } finally { $('go').disabled = false; }
 }
 
-function computeScale(){
-  const m = METRICS[idx];
-  const v = features.map(f=>f.properties[m.prop]).filter(x=>!isNaN(x)).sort((a,b)=>a-b);
-  const lo = quantile(v,0.05), hi = quantile(v,0.95);
-  scale = {lo, hi: hi>lo?hi:lo+1, values:v};
+function computeScales(){
+  METRICS.forEach(m=>{
+    if (m.raster) return;
+    const v = features.map(f=>f.properties[m.prop]).filter(x=>!isNaN(x)).sort((a,b)=>a-b);
+    const lo = quantile(v,0.05), hi = quantile(v,0.95);
+    m.scale = {lo, hi: hi>lo?hi:lo+1, values:v};
+  });
 }
-function styleFor(f){
-  const m = METRICS[idx], x = f.properties[m.prop];
-  if (isNaN(x)) return {fillColor:'#bbb', fillOpacity:.35, color:'#888', weight:.5, dashArray:'3'};
-  return {fillColor: ramp(m.colors,(x-scale.lo)/(scale.hi-scale.lo)), fillOpacity:.75, color:'#fff', weight:.8};
+function fillStyle(i, f){
+  const m = METRICS[i], w = weights[i], x = f.properties[m.prop];
+  if (isNaN(x)) return {fillColor:'#bbb', fillOpacity:.3*w, stroke:false};
+  return {fillColor: ramp(m.colors,(x-m.scale.lo)/(m.scale.hi-m.scale.lo)), fillOpacity:.78*w, stroke:false};
 }
-function update(){
-  const m = METRICS[idx];
-  computeScale();
-  layer.setStyle(styleFor);
-  document.querySelectorAll('#ticks span').forEach(s=>s.classList.toggle('on', +s.dataset.i===idx));
-  $('desc').textContent = m.desc;
-  $('legend').innerHTML = '<div class="bar" style="background:linear-gradient(90deg,'+m.colors.join(',')+')"></div>'
-    +'<div class="lab"><span>'+m.fmt(scale.lo)+'</span><span>'+m.fmt(scale.hi)+'</span></div>'
-    +'<div class="lab"><span>'+m.lo+'</span><span>'+m.hi+'</span></div>';
-  drawHist(m);
-  const v = scale.values, med = v[Math.floor(v.length/2)];
-  $('stats').innerHTML = [['Lowest tract',v[0]],['Median tract',med],['Highest tract',v[v.length-1]]]
-    .map(([k,x])=>'<div class="stat"><span>'+k+'</span><b>'+m.fmt(x)+'</b></div>').join('');
+function buildLayers(){
+  tractLayers.forEach(l=>l.remove()); if (hitLayer) hitLayer.remove();
+  const fc = {type:'FeatureCollection', features};
+  tractLayers = [0,1,2].map(i=>L.geoJSON(fc, {pane:'tracts', interactive:false, style:f=>fillStyle(i,f)}).addTo(map));
+  // transparent top layer: thin tract outlines + hover tooltips for all three measures
+  hitLayer = L.geoJSON(fc, {
+    pane:'hit', style:{fillColor:'#000', fillOpacity:0, color:'#fff', weight:.8, opacity:.6},
+    onEachFeature:(f,l)=>{
+      const p = f.properties;
+      l.bindTooltip('<b>Tract '+p.TRACT.replace(/(\d\d)$/,'.$1')+'</b><br>Population: '+Math.round(p.pop).toLocaleString()
+        +'<br>Median income: '+(isNaN(p.income)?'n/a':METRICS[0].fmt(p.income))
+        +'<br>People of color: '+p.poc.toFixed(0)+'%'
+        +'<br>Non-English at home: '+(isNaN(p.nonEng)?'n/a':p.nonEng.toFixed(0)+'%'), {sticky:true});
+    }
+  }).addTo(map);
+}
+
+// ---- heat raster: one image covering the current view, refreshed when the map moves
+function refreshHeat(){
+  if (!features.length || weights[3] <= 0) return;
+  const b = map.getBounds(), s = map.getSize(), n = ++heatSeq;
+  const sw = L.CRS.EPSG3857.project(b.getSouthWest()), ne = L.CRS.EPSG3857.project(b.getNorthEast());
+  const url = heatBase + '?' + new URLSearchParams({
+    bbox:[sw.x,sw.y,ne.x,ne.y].join(','), bboxSR:3857, imageSR:3857, size:s.x+','+s.y,
+    format:'png32', transparent:true, renderingRule:HEAT_RULE, f:'image'});
+  const next = L.imageOverlay(url, b, {pane:'heat', opacity:.85*weights[3]});
+  next.once('load', ()=>{ $('heatNote').textContent=''; if (n===heatSeq){ if (heatOverlay) heatOverlay.remove(); heatOverlay = next; } else next.remove(); });
+  next.once('error', ()=>{
+    next.remove();
+    if (heatBase === HEAT_URL) { heatBase = '/proxy/heat'; return refreshHeat(); }   // works when served by server.py
+    heatBase = HEAT_URL;
+    $('heatNote').textContent = 'Could not load heat data (your browser or network may be blocking tplgis.org).';
+  });
+  next.addTo(map);
+}
+map.on('moveend', refreshHeat);
+
+// ---- slider position 0..3: each layer fades in/out by its distance from the slider
+function setPos(pos){
+  weights = METRICS.map((_,i)=>Math.max(0, 1-Math.abs(pos-i)));
+  tractLayers.forEach((l,i)=>l.setStyle(f=>fillStyle(i,f)));
+  if (heatOverlay) heatOverlay.setOpacity(.85*weights[3]);
+  if (weights[3] > 0 && !heatOverlay) refreshHeat();
+  document.querySelectorAll('#ticks span').forEach((s,i)=>{ s.style.opacity = .4+.6*weights[i]; s.classList.toggle('on', weights[i] >= .5); });
+  const shown = weights.map((w,i)=>[w,i]).filter(([w])=>w>.12).sort((a,b)=>b[0]-a[0]).map(([,i])=>i);
+  const top = shown[0];
+  $('desc').textContent = shown.length>1 ? 'Blending: '+shown.map(i=>METRICS[i].name).join(' + ')+'. '+METRICS[top].desc : METRICS[top].desc;
+  $('legend').innerHTML = shown.map(i=>{
+    const m = METRICS[i], sc = m.scale;
+    return '<div class="lg" style="opacity:'+(.45+.55*weights[i])+'"><b>'+m.title+'</b>'
+      +'<div class="bar" style="background:linear-gradient(90deg,'+m.colors.join(',')+')"></div>'
+      +(m.raster ? '' : '<div class="lab"><span>'+m.fmt(sc.lo)+'</span><span>'+m.fmt(sc.hi)+'</span></div>')
+      +'<div class="lab"><span>'+m.lo+'</span><span>'+m.hi+'</span></div></div>';
+  }).join('');
+  const m = METRICS[top];
+  $('spread').style.display = m.raster ? 'none' : '';
+  if (!m.raster) {
+    drawHist(m);
+    const v = m.scale.values, med = v[Math.floor(v.length/2)];
+    $('stats').innerHTML = [['Lowest tract',v[0]],['Median tract',med],['Highest tract',v[v.length-1]]]
+      .map(([k,x])=>'<div class="stat"><span>'+k+'</span><b>'+m.fmt(x)+'</b></div>').join('');
+  }
 }
 function drawHist(m){
-  const c = $('hist'), g = c.getContext('2d'), W = c.width, H = c.height, n = 12;
+  const c = $('hist'), g = c.getContext('2d'), W = c.width, H = c.height, n = 12, sc = m.scale;
   g.clearRect(0,0,W,H);
-  const v = scale.values, lo = v[0], hi = v[v.length-1], step = (hi-lo)/n || 1, bins = Array(n).fill(0);
+  const v = sc.values, lo = v[0], hi = v[v.length-1], step = (hi-lo)/n || 1, bins = Array(n).fill(0);
   v.forEach(x=>bins[Math.min(n-1,Math.floor((x-lo)/step))]++);
   const mx = Math.max(...bins), bw = W/n;
   bins.forEach((b,i)=>{
     const h = (H-8)*b/mx, mid = lo+step*(i+.5);
-    g.fillStyle = ramp(m.colors,(mid-scale.lo)/(scale.hi-scale.lo));
+    g.fillStyle = ramp(m.colors,(mid-sc.lo)/(sc.hi-sc.lo));
     g.fillRect(i*bw+2, H-h, bw-4, h);
   });
   g.strokeStyle = '#999'; g.beginPath(); g.moveTo(0,H-.5); g.lineTo(W,H-.5); g.stroke();
 }
 
-$('slider').addEventListener('input', e=>{ idx = +e.target.value; update(); });
-$('ticks').addEventListener('click', e=>{ if(e.target.dataset.i && features.length){ idx=+e.target.dataset.i; $('slider').value=idx; update(); }});
+$('slider').addEventListener('input', e=> setPos(+e.target.value/100));
+$('ticks').addEventListener('click', e=>{ if(e.target.dataset.i && features.length){ $('slider').value = e.target.dataset.i*100; setPos(+e.target.dataset.i); }});
 $('f').addEventListener('submit', e=>{
   e.preventDefault();
   const zip = $('zip').value.trim();
