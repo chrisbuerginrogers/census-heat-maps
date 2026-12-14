@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Heat Severity in Medford</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<style>
+  html, body, #map { height:100%; margin:0; }
+  body { font-family: Georgia, 'Source Serif Pro', serif; }
+  .legend { background:#fff; padding:14px 22px 10px; box-shadow:0 1px 6px rgba(0,0,0,.3); line-height:1.3; }
+  .legend h1 { font-size:20px; margin:0 0 8px; }
+  .legend h2 { font-size:15px; font-weight:normal; margin:0 0 6px; }
+  .legend .row { display:flex; align-items:center; gap:10px; margin:5px 0; font-size:14px; }
+  .legend .sw { width:22px; height:22px; flex:none; }
+  .legend small { display:block; color:#666; font-size:11px; margin-top:8px; max-width:230px; font-family:system-ui,sans-serif; }
+  .mix { margin:10px 0 4px; }
+  .mix input { width:100%; accent-color:#7a1fa2; }
+  .mix .ends { display:flex; justify-content:space-between; font:13px system-ui,sans-serif; color:#444; }
+  .mix .ends b { color:#000; }
+  #msg { position:absolute; z-index:1000; top:10px; left:50px; background:#fff; padding:6px 10px; border-radius:4px; font:13px system-ui; display:none; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="msg"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script>
+const HEAT_URL = '/proxy/heat';
+const BOUNDARY_URL = 'https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/Places_CouSub_ConCity_SubMCD/MapServer/25/query';
+const CLASSES = [
+  [1,[252,222,208],'1 (Mild Heat Area)'],
+  [2,[246,185,160],'2'],
+  [3,[235,115,82],'3'],
+  [4,[190,40,35],'4'],
+  [5,[130,20,20],'5 (Severe Heat Area)'],
+];
+const RULE = JSON.stringify({rasterFunction:'Colormap', rasterFunctionArguments:{Colormap:CLASSES.map(c=>[c[0],...c[1]])}});
+
+const map = L.map('map');
+const base = L.tileLayer('/proxy/base/{z}/{x}/{y}.png',
+  {attribution:'Basemap: Esri · Heat: Trust for Public Land (2022) · Boundary: U.S. Census TIGERweb', maxZoom:19}).addTo(map);
+map.createPane('heat').style.zIndex = 350;
+map.createPane('labels').style.zIndex = 450;
+map.getPane('labels').style.pointerEvents = 'none';
+
+const legend = L.control({position:'bottomleft'});
+legend.onAdd = () => {
+  const d = L.DomUtil.create('div','legend');
+  d.innerHTML = '<h1 id="ttl">Heat Severity in Medford</h1>' +
+    '<div class="mix"><div class="ends"><span id="eh"><b>Heat</b></span><span id="et">Tree cover</span></div>' +
+    '<input id="mix" type="range" min="0" max="100" value="0" aria-label="Heat versus tree cover"></div>' +
+    '<div id="heatKey"><h2>Heat Severity</h2><h2>Value</h2>' +
+    CLASSES.map(c=>`<div class="row"><span class="sw" style="background:rgb(${c[1]})"></span>${c[2]}</div>`).join('') +
+    '<small>Relative to the rest of the city: 1 is slightly above the city average, 5 is significantly above it. Unshaded areas are at or below average.</small></div>' +
+    '<div id="treeKey" style="display:none"><h2>Tree canopy cover</h2>' +
+    '<div style="height:14px;width:230px;border:1px solid #ccc;background:linear-gradient(90deg,#e5f5e0,#00441b)"></div>' +
+    '<div style="display:flex;justify-content:space-between;width:230px;font:12px system-ui"><span>Sparse</span><span>Dense</span></div>' +
+    '<small>Darker green = more tree canopy in each 30 m pixel (USFS / NLCD). Slide to blend the two layers.</small></div>';
+  L.DomEvent.disableClickPropagation(d);
+  return d;
+};
+legend.addTo(map);
+
+const layers = {
+  heat:  {url:HEAT_URL, extra:{renderingRule:RULE}, overlay:null, seq:0, opacity:1},
+  trees: {url:'/proxy/trees', extra:{}, overlay:null, seq:0, opacity:0},
+};
+function refreshLayer(name){
+  const L_ = layers[name], b = map.getBounds(), s = map.getSize(), n = ++L_.seq;
+  const sw = L.CRS.EPSG3857.project(b.getSouthWest()), ne = L.CRS.EPSG3857.project(b.getNorthEast());
+  const u2 = L_.url + '?' + new URLSearchParams({
+    bbox:[sw.x,sw.y,ne.x,ne.y].join(','), bboxSR:3857, imageSR:3857,
+    size:s.x+','+s.y, format:'png32', transparent:true, f:'image', ...L_.extra
+  });
+  const next = L.imageOverlay(u2, b, {pane:'heat', opacity:L_.opacity});
+  next.once('load', ()=>{ if (n===L_.seq){ if (L_.overlay) L_.overlay.remove(); L_.overlay = next; } else next.remove(); });
+  next.once('error', ()=>{ next.remove(); const m = document.getElementById('msg'); m.textContent = 'Could not load ' + name + ' data. Run server.py and open http://127.0.0.1:8766/medford.html (Live Server cannot proxy).'; console.error(name + ' image failed:', u2); m.style.display='block'; });
+  next.addTo(map);
+}
+function refreshHeat(){ refreshLayer('heat'); refreshLayer('trees'); }
+function applyMix(){
+  const v = +document.getElementById('mix').value / 100;
+  layers.heat.opacity = Math.min(1, 2*(1-v)) * .85;   // heat fades out over the first half..second half
+  layers.trees.opacity = Math.min(1, 2*v) * .85;      // trees fade in; both visible near the middle
+  for (const k in layers) if (layers[k].overlay) layers[k].overlay.setOpacity(layers[k].opacity);
+  const showTrees = v >= .5;
+  document.getElementById('heatKey').style.display = showTrees ? 'none' : '';
+  document.getElementById('treeKey').style.display = showTrees ? '' : 'none';
+  document.getElementById('ttl').textContent = (showTrees ? 'Tree Cover' : 'Heat Severity') + ' in Medford';
+  document.getElementById('eh').innerHTML = showTrees ? 'Heat' : '<b>Heat</b>';
+  document.getElementById('et').innerHTML = showTrees ? '<b>Tree cover</b>' : 'Tree cover';
+}
+document.getElementById('mix').addEventListener('input', applyMix);
+applyMix();
+
+fetch(BOUNDARY_URL + '?' + new URLSearchParams({
+  where:"BASENAME='Medford' AND STATE='25'", outFields:'NAME', outSR:4326, f:'geojson', maxAllowableOffset:0.00003
+})).then(r=>r.json()).then(g=>{
+  const outline = L.geoJSON(g, {style:{color:'#7a1fa2', weight:3, fill:false}, pane:'labels'}).addTo(map);
+  map.fitBounds(outline.getBounds(), {padding:[30,30]});
+  refreshHeat();
+  map.on('moveend', refreshHeat);
+}).catch(()=>{ map.setView([42.418,-71.106],13); refreshHeat(); map.on('moveend', refreshHeat); });
+</script>
+</body>
+</html>

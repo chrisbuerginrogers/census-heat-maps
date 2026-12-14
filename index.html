@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZIP Code Demographic Heat Map</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1c2330; --muted:#667085; --line:#e1e4ea; --accent:#3b5bdb; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui,-apple-system,Segoe UI,sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:16px 20px; background:var(--card); border-bottom:1px solid var(--line); display:flex; flex-wrap:wrap; gap:12px; align-items:center; }
+  h1 { font-size:18px; margin:0 12px 0 0; }
+  form { display:flex; gap:8px; }
+  input[type=text] { width:120px; padding:8px 10px; font-size:16px; border:1px solid var(--line); border-radius:8px; }
+  button { padding:8px 16px; font-size:15px; border:0; border-radius:8px; background:var(--accent); color:#fff; cursor:pointer; }
+  button:disabled { opacity:.6; cursor:wait; }
+  #status { color:var(--muted); font-size:14px; }
+  #status.err { color:#c92a2a; }
+  main { display:grid; grid-template-columns: 1fr 320px; height:calc(100vh - 66px); }
+  #map { height:100%; background:#dde; }
+  aside { padding:18px; overflow:auto; background:var(--card); border-left:1px solid var(--line); }
+  aside h2 { font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:18px 0 8px; }
+  aside h2:first-child { margin-top:0; }
+  .ticks { display:flex; justify-content:space-between; font-size:13px; color:var(--muted); margin-top:2px; }
+  .ticks span { cursor:pointer; flex:1; text-align:center; }
+  .ticks span:first-child { text-align:left; } .ticks span:last-child { text-align:right; }
+  .ticks span.on { color:var(--ink); font-weight:600; }
+  input[type=range] { width:100%; accent-color:var(--accent); }
+  #legend .bar { height:12px; border-radius:6px; }
+  #legend .lab { display:flex; justify-content:space-between; font-size:13px; color:var(--muted); margin-top:3px; }
+  #desc { font-size:14px; color:var(--muted); }
+  canvas { width:100%; height:90px; display:block; }
+  .stat { display:flex; justify-content:space-between; font-size:14px; padding:3px 0; border-bottom:1px solid var(--line); }
+  details { margin-top:18px; font-size:13px; color:var(--muted); }
+  details input { width:100%; padding:6px 8px; margin-top:6px; border:1px solid var(--line); border-radius:6px; }
+  @media (max-width:800px){ main{ grid-template-columns:1fr; grid-template-rows:55vh auto; height:auto; } aside{ border-left:0; border-top:1px solid var(--line);} }
+</style>
+</head>
+<body>
+<header>
+  <h1>ZIP Code Heat Map</h1>
+  <form id="f">
+    <input id="zip" type="text" inputmode="numeric" maxlength="5" placeholder="ZIP code" autofocus>
+    <button id="go">Show map</button>
+  </form>
+  <span id="status">Enter a 5-digit ZIP code to begin.</span>
+</header>
+<main>
+  <div id="map"></div>
+  <aside>
+    <h2>Slide to change layer</h2>
+    <input id="slider" type="range" min="0" max="2" step="1" value="0" disabled>
+    <div class="ticks" id="ticks"><span data-i="0" class="on">Wealth</span><span data-i="1">Race</span><span data-i="2">Language</span></div>
+    <p id="desc"></p>
+    <h2>Legend</h2>
+    <div id="legend"></div>
+    <h2>Spread across this area</h2>
+    <canvas id="hist" width="600" height="180"></canvas>
+    <div id="stats"></div>
+    <details>
+      <summary>Census API key (optional)</summary>
+      If the Census API rejects requests, paste a free key from api.census.gov/data/key_signup.html.
+      <input id="key" placeholder="API key">
+    </details>
+    <p style="font-size:12px;color:var(--muted);margin-top:16px">Data: U.S. Census Bureau ACS 5-year (2023), by census tract. Tract boundaries: TIGERweb. ZIP lookup: Zippopotam.us.</p>
+  </aside>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script>
+const YEAR = 2023;
+const METRICS = [
+  { name:'Wealth', prop:'income', title:'Median household income',
+    desc:'Median household income per census tract. Darker green = higher income.',
+    colors:['#f7fcb9','#addd8e','#41ab5d','#006837'],
+    fmt:v=>'$'+Math.round(v).toLocaleString(), lo:'Lower income', hi:'Higher income' },
+  { name:'Race', prop:'poc', title:'People of color',
+    desc:'Share of residents who are not non-Hispanic white. Darker purple = a larger share.',
+    colors:['#f2f0f7','#cbc9e2','#9e9ac8','#54278f'],
+    fmt:v=>v.toFixed(0)+'%', lo:'Smaller share', hi:'Larger share' },
+  { name:'Language', prop:'nonEng', title:'Speak a language other than English at home',
+    desc:'Share of residents 5+ who speak a language other than English at home. Darker orange = a larger share.',
+    colors:['#ffffd4','#fed98e','#fe9929','#993404'],
+    fmt:v=>v.toFixed(0)+'%', lo:'Smaller share', hi:'Larger share' },
+];
+
+const map = L.map('map').setView([39.5,-98.35],4);
+L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',
+  {attribution:'&copy; OpenStreetMap &copy; CARTO', maxZoom:19}).addTo(map);
+let layer = null, features = [], idx = 0, scale = null;
+
+const $ = id => document.getElementById(id);
+const status = (t, err) => { $('status').textContent = t; $('status').className = err ? 'err' : ''; };
+
+function hex(c){ return [1,3,5].map(i=>parseInt(c.substr(i,2),16)); }
+function ramp(colors, t){
+  t = Math.max(0, Math.min(1, t));
+  const s = t*(colors.length-1), i = Math.min(Math.floor(s), colors.length-2), f = s-i;
+  const a = hex(colors[i]), b = hex(colors[i+1]);
+  return 'rgb('+a.map((x,k)=>Math.round(x+(b[k]-x)*f)).join(',')+')';
+}
+function quantile(sorted, q){ return sorted[Math.min(sorted.length-1, Math.floor(q*(sorted.length-1)))]; }
+
+async function getJSON(url){
+  const r = await fetch(url);
+  if (!r.ok || r.redirected && /missing_key/.test(r.url)) throw new Error('Request failed ('+r.status+')');
+  return r.json();
+}
+
+async function load(zip){
+  $('go').disabled = true; $('slider').disabled = true;
+  try {
+    status('Looking up ZIP…');
+    let z;
+    try { z = await getJSON('https://api.zippopotam.us/us/'+zip); }
+    catch(e){ throw new Error('ZIP code not found.'); }
+    const lat = +z.places[0].latitude, lon = +z.places[0].longitude;
+    const dLat = 0.05, dLon = 0.05/Math.cos(lat*Math.PI/180);
+    status('Loading tract boundaries for '+z.places[0]['place name']+', '+z.places[0]['state abbreviation']+'…');
+    const env = [lon-dLon, lat-dLat, lon+dLon, lat+dLat].join(',');
+    const geo = await getJSON('https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/Tracts_Blocks/MapServer/0/query'
+      +'?where=1%3D1&geometry='+env+'&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects'
+      +'&outFields=GEOID,STATE,COUNTY,TRACT&outSR=4326&f=geojson');
+    if (!geo.features || !geo.features.length) throw new Error('No census tracts found near that ZIP.');
+
+    status('Loading Census data…');
+    const key = $('key').value.trim();
+    const counties = [...new Set(geo.features.map(f=>f.properties.STATE+'|'+f.properties.COUNTY))];
+    const vars = 'B19013_001E,B03002_001E,B03002_003E,B06007_001E,B06007_002E';
+    const rows = await Promise.all(counties.map(c=>{
+      const [s,co] = c.split('|');
+      return getJSON('https://api.census.gov/data/'+YEAR+'/acs/acs5?get='+vars+'&for=tract:*&in=state:'+s+'&in=county:'+co+(key?'&key='+key:''));
+    }));
+    const data = {};
+    rows.forEach(t=>{
+      const h = t[0];
+      t.slice(1).forEach(r=>{
+        const o = {}; h.forEach((k,i)=>o[k]=r[i]===null?NaN:+r[i]);
+        data[r[h.indexOf('state')]+r[h.indexOf('county')]+r[h.indexOf('tract')]] = o;
+      });
+    });
+    features = geo.features.filter(f=>{
+      const d = data[f.properties.GEOID];
+      if (!d || !(d.B03002_001E > 0)) return false;
+      const inc = d.B19013_001E;
+      f.properties.income = inc > 0 ? inc : NaN;      // negative sentinel values = suppressed
+      f.properties.poc = 100*(1 - d.B03002_003E/d.B03002_001E);
+      f.properties.nonEng = d.B06007_001E > 0 ? 100*(1 - d.B06007_002E/d.B06007_001E) : NaN;
+      f.properties.pop = d.B03002_001E;
+      return true;
+    });
+    if (!features.length) throw new Error('No data available for tracts in this area.');
+
+    if (layer) layer.remove();
+    layer = L.geoJSON({type:'FeatureCollection', features}, {
+      style: styleFor,
+      onEachFeature: (f,l)=>{
+        const p = f.properties;
+        l.bindTooltip('<b>Tract '+p.TRACT.replace(/(\d\d)$/,'.$1')+'</b><br>Population: '+Math.round(p.pop).toLocaleString()
+          +'<br>Median income: '+(isNaN(p.income)?'n/a':METRICS[0].fmt(p.income))
+          +'<br>People of color: '+p.poc.toFixed(0)+'%'
+          +'<br>Non-English at home: '+(isNaN(p.nonEng)?'n/a':p.nonEng.toFixed(0)+'%'), {sticky:true});
+      }
+    }).addTo(map);
+    map.fitBounds(layer.getBounds());
+    $('slider').disabled = false;
+    update();
+    status(z.places[0]['place name']+', '+z.places[0]['state abbreviation']+' · '+features.length+' census tracts');
+  } catch(e) {
+    status(e.message + (/Request failed|Failed to fetch|NetworkError/.test(e.message) ? ' If the Census API is rejecting requests, add a free API key (sidebar).' : ''), true);
+  } finally { $('go').disabled = false; }
+}
+
+function computeScale(){
+  const m = METRICS[idx];
+  const v = features.map(f=>f.properties[m.prop]).filter(x=>!isNaN(x)).sort((a,b)=>a-b);
+  const lo = quantile(v,0.05), hi = quantile(v,0.95);
+  scale = {lo, hi: hi>lo?hi:lo+1, values:v};
+}
+function styleFor(f){
+  const m = METRICS[idx], x = f.properties[m.prop];
+  if (isNaN(x)) return {fillColor:'#bbb', fillOpacity:.35, color:'#888', weight:.5, dashArray:'3'};
+  return {fillColor: ramp(m.colors,(x-scale.lo)/(scale.hi-scale.lo)), fillOpacity:.75, color:'#fff', weight:.8};
+}
+function update(){
+  const m = METRICS[idx];
+  computeScale();
+  layer.setStyle(styleFor);
+  document.querySelectorAll('#ticks span').forEach(s=>s.classList.toggle('on', +s.dataset.i===idx));
+  $('desc').textContent = m.desc;
+  $('legend').innerHTML = '<div class="bar" style="background:linear-gradient(90deg,'+m.colors.join(',')+')"></div>'
+    +'<div class="lab"><span>'+m.fmt(scale.lo)+'</span><span>'+m.fmt(scale.hi)+'</span></div>'
+    +'<div class="lab"><span>'+m.lo+'</span><span>'+m.hi+'</span></div>';
+  drawHist(m);
+  const v = scale.values, med = v[Math.floor(v.length/2)];
+  $('stats').innerHTML = [['Lowest tract',v[0]],['Median tract',med],['Highest tract',v[v.length-1]]]
+    .map(([k,x])=>'<div class="stat"><span>'+k+'</span><b>'+m.fmt(x)+'</b></div>').join('');
+}
+function drawHist(m){
+  const c = $('hist'), g = c.getContext('2d'), W = c.width, H = c.height, n = 12;
+  g.clearRect(0,0,W,H);
+  const v = scale.values, lo = v[0], hi = v[v.length-1], step = (hi-lo)/n || 1, bins = Array(n).fill(0);
+  v.forEach(x=>bins[Math.min(n-1,Math.floor((x-lo)/step))]++);
+  const mx = Math.max(...bins), bw = W/n;
+  bins.forEach((b,i)=>{
+    const h = (H-8)*b/mx, mid = lo+step*(i+.5);
+    g.fillStyle = ramp(m.colors,(mid-scale.lo)/(scale.hi-scale.lo));
+    g.fillRect(i*bw+2, H-h, bw-4, h);
+  });
+  g.strokeStyle = '#999'; g.beginPath(); g.moveTo(0,H-.5); g.lineTo(W,H-.5); g.stroke();
+}
+
+$('slider').addEventListener('input', e=>{ idx = +e.target.value; update(); });
+$('ticks').addEventListener('click', e=>{ if(e.target.dataset.i && features.length){ idx=+e.target.dataset.i; $('slider').value=idx; update(); }});
+$('f').addEventListener('submit', e=>{
+  e.preventDefault();
+  const zip = $('zip').value.trim();
+  if (!/^\d{5}$/.test(zip)) return status('Please enter a valid 5-digit ZIP code.', true);
+  load(zip);
+});
+$('desc').textContent = METRICS[0].desc;
+</script>
+</body>
+</html>
