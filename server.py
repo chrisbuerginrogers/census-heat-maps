@@ -2,6 +2,7 @@
 """Serves this folder and proxies map tiles + heat imagery so the browser only talks to localhost."""
 import http.server, urllib.request, urllib.parse, re, sys, json
 
+HEAT_ID = 'https://server4.tplgis.org/arcgis4/rest/services/NATIONAL/uhi_city_severity_2022/ImageServer/identify'
 HEAT = 'https://server4.tplgis.org/arcgis4/rest/services/NATIONAL/uhi_city_severity_2022/ImageServer/exportImage'
 TREES = 'https://imagery.geoplatform.gov/iipp/rest/services/Vegetation/USFS_EDW_NLCD_TCC_CONUS/ImageServer/exportImage'
 TILE = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}'
@@ -24,6 +25,8 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.send_error(502, str(e)[:100])
     def do_GET(self):
         p = urllib.parse.urlparse(self.path)
+        if p.path == '/proxy/heat/identify':
+            return self._proxy(HEAT_ID + '?' + p.query)
         if p.path == '/proxy/heat':
             return self._proxy(HEAT + '?' + p.query)
         if p.path == '/proxy/trees':
