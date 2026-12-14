@@ -30,9 +30,9 @@ These are third-party services; check each provider's terms before using this be
 
 ## `index.html` — ZIP code demographic map
 
-Enter a ZIP code to see census tracts shaded by median income, share of people of color, or share speaking a non-English language at home (slider switches layers). Open the file directly in a browser.
+Enter a ZIP code to see census tracts shaded by median household income, share of people of color, or share speaking a non-English language at home (slider switches layers). It runs entirely in the browser; open the file directly or use the GitHub Pages site. No API key needed.
 
-Uses U.S. Census ACS 5-year (2023) data. If the Census API rejects requests, paste a free key from <https://api.census.gov/data/key_signup.html> into the sidebar box. This page has not been tested against live Census data.
+Data: American Community Survey 5-year estimates by census tract, served by Esri's public Living Atlas ACS layers (U.S. Census Bureau data); tract boundaries from TIGERweb; ZIP lookup from Zippopotam.us; basemap from Esri. Median income is top-coded at $250,001 by the Census Bureau. (The Census Bureau's own data API now requires a key, so it isn't used.)
 
 ## Notes
 
