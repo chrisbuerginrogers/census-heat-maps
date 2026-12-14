@@ -153,6 +153,7 @@ async function load(zip){
     });
     if (!features.length) throw new Error('No data available for tracts in this area.');
 
+    computeScale();   // styleFor() needs the scale as soon as the layer is created
     if (layer) layer.remove();
     layer = L.geoJSON({type:'FeatureCollection', features}, {
       style: styleFor,
